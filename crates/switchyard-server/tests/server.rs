@@ -892,12 +892,14 @@ mirror_target = 'mirror'
     let first_trace = "a1111111111111111111111111111111";
     let second_trace = "a2222222222222222222222222222222";
     let duration = Duration::from_secs(3);
+    let large_input = "x".repeat(128 * 1024 + 1);
     let first = json!({"model":"agent","stream":true,"store":false,"max_output_tokens":128,
-                       "input":[{"role":"user","content":"Check the location"}], "tools":tools});
+                       "input":[{"role":"user","content":large_input}], "tools":tools});
     let response = timeout(
         duration,
-        switchyard_llm_client::with_trace_content(
+        switchyard_llm_client::with_trace_content_input_limit(
             send(first.clone(), first_trace),
+            std::num::NonZeroUsize::new(256 * 1024).unwrap(),
             std::convert::identity,
         ),
     )
@@ -943,7 +945,7 @@ mirror_target = 'mirror'
     release_mirror.add_permits(1);
 
     let history = json!([
-        {"role":"user","content":"Check the location"},
+        first["input"][0].clone(),
         {"type":"function_call","call_id":"call_primary","name":"primary_tool","arguments":"{\"location\":\"primary\"}"},
         {"type":"function_call_output","call_id":"call_primary","output":"Primary tool result"}
     ]);
@@ -1000,6 +1002,18 @@ mirror_target = 'mirror'
                     .unwrap()
             };
             assert_eq!(attr("switchyard.call_role"), role);
+            if trace == first_trace {
+                let input: Value = serde_json::from_str(&attr("input.value"))?;
+                assert_eq!(input["input"], first["input"]);
+            } else {
+                assert!(
+                    span.attributes
+                        .iter()
+                        .all(|entry| entry.key.as_str() != "input.value")
+                );
+                assert_eq!(attr("switchyard.input.value.omitted"), "size_limit");
+                assert!(attr("switchyard.input.value.size_bytes").parse::<usize>()? > 128 * 1024);
+            }
             let output: Value = serde_json::from_str(&attr("output.value"))?;
             assert_eq!(output[0]["name"], format!("{role}_tool"));
             let arguments: Value = serde_json::from_str(output[0]["arguments"].as_str().unwrap())?;

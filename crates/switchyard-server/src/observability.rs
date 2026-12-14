@@ -4,6 +4,7 @@
 //! Process-wide tracing and OpenTelemetry setup for server hosts.
 
 use std::env;
+use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 
 use axum::http::HeaderMap;
@@ -12,6 +13,7 @@ use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
+use switchyard_llm_client::DEFAULT_TRACE_INPUT_MAX_BYTES;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -21,19 +23,17 @@ use crate::{ServerError, ServerResult, metrics};
 
 const DEFAULT_LOG_FILTER: &str = "info,opentelemetry=warn";
 const DEFAULT_SERVICE_NAME: &str = "switchyard-server";
+const CAPTURE_INPUT_MAX_BYTES_ENV: &str = "SWITCHYARD_OTEL_CAPTURE_INPUT_MAX_BYTES";
 
 struct Observability {
     tracer_provider: Option<SdkTracerProvider>,
+    trace_input_max_bytes: Option<NonZeroUsize>,
 }
 
 static OBSERVABILITY: OnceLock<Result<Observability, String>> = OnceLock::new();
 
-pub(crate) fn capture_trace_content() -> bool {
-    OBSERVABILITY.get().is_some_and(|result| {
-        result
-            .as_ref()
-            .is_ok_and(|config| config.tracer_provider.is_some())
-    }) && env_var_is_true("SWITCHYARD_OTEL_CAPTURE_CONTENT")
+pub(crate) fn trace_input_max_bytes() -> Option<NonZeroUsize> {
+    OBSERVABILITY.get()?.as_ref().ok()?.trace_input_max_bytes
 }
 
 /// Installs metrics and tracing once for either the binary or an embedded host.
@@ -114,9 +114,12 @@ pub(crate) fn resource() -> Resource {
 fn initialize() -> Result<Observability, String> {
     metrics::registry()?;
 
-    let tracer_provider = otlp_enabled("TRACES")
-        .then(build_tracer_provider)
-        .transpose()?;
+    let export_traces = otlp_enabled("TRACES");
+    let trace_input_max_bytes = (export_traces
+        && env_var_is_true("SWITCHYARD_OTEL_CAPTURE_CONTENT"))
+    .then(read_trace_input_max_bytes)
+    .transpose()?;
+    let tracer_provider = export_traces.then(build_tracer_provider).transpose()?;
     let filter = log_filter()?;
     let format = tracing_subscriber::fmt::layer()
         .with_ansi(false)
@@ -141,7 +144,20 @@ fn initialize() -> Result<Observability, String> {
             .map_err(|error| format!("failed to initialize tracing: {error}"))?;
     }
 
-    Ok(Observability { tracer_provider })
+    Ok(Observability {
+        tracer_provider,
+        trace_input_max_bytes,
+    })
+}
+
+fn read_trace_input_max_bytes() -> Result<NonZeroUsize, String> {
+    match env::var(CAPTURE_INPUT_MAX_BYTES_ENV) {
+        Err(env::VarError::NotPresent) => Ok(DEFAULT_TRACE_INPUT_MAX_BYTES),
+        value => value
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| format!("{CAPTURE_INPUT_MAX_BYTES_ENV} must be a positive byte count")),
+    }
 }
 
 fn log_filter() -> Result<EnvFilter, String> {

@@ -22,10 +22,20 @@ The Switchyard server records model-call content only when trace export is
 enabled and `SWITCHYARD_OTEL_CAPTURE_CONTENT=true`. For OpenAI Responses calls,
 `input.value` contains the final upstream JSON body and `output.value` contains
 the model's returned output items, including proposed tool names and arguments.
-For a stream, the output comes from the terminal response event. Each field is
-omitted if its JSON exceeds 128 KiB. The server applies its configured provider
-key redaction. Hosts using the client library can enable the same capture for a
-call with `switchyard_llm_client::with_trace_content` and a JSON redactor.
+For a stream, the output comes from the terminal response event. The server
+applies its configured provider key redaction.
+
+The input limit is 128 KiB by default. Set `SWITCHYARD_OTEL_CAPTURE_INPUT_MAX_BYTES`
+to a positive number of bytes in the server environment to change it for both
+primary and mirror calls. The output limit is 128 KiB. If the JSON exceeds its
+limit before or after redaction, the field is omitted, and the span records
+`switchyard.input.value.omitted` or `switchyard.output.value.omitted` as
+`size_limit`. The corresponding `.size_bytes` attribute gives the byte count
+that exceeded the limit.
+
+Hosts using the client library can enable capture with
+`switchyard_llm_client::with_trace_content` and a JSON redactor, or use
+`with_trace_content_input_limit` to set an input limit for the call.
 
 ## Spans and attributes
 

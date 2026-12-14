@@ -34,7 +34,7 @@ use crate::error::{LlmClientError, Result};
 use crate::media::{MediaError, MediaProcessor};
 use crate::metrics;
 use crate::observed_translation;
-use crate::payload_capture::{TraceContentRedactor, record_trace_json, trace_content_redactor};
+use crate::payload_capture::{TraceContentCapture, trace_content_capture};
 
 mod mirror;
 pub use mirror::MirroringClient;
@@ -420,9 +420,9 @@ impl TranslatingLlmClient {
         record_gen_ai_request(&url, provider_model_id, streaming);
         if endpoint.allows_streaming()
             && wire_format == WireFormat::OpenAiResponses
-            && let Some(redact_json) = trace_content_redactor()
+            && let Some(capture) = trace_content_capture()
         {
-            record_trace_json(&Span::current(), "input.value", &body, &redact_json);
+            capture.record_input(&Span::current(), &body);
         }
 
         let shared_body;
@@ -883,7 +883,7 @@ impl TranslatingLlmClient {
             backend,
             wire_format,
             metadata,
-            trace_content_redactor(),
+            trace_content_capture(),
         )
     }
 }
@@ -893,16 +893,16 @@ fn decode_completion(
     backend: &Backend,
     wire_format: WireFormat,
     metadata: Option<Metadata>,
-    redact_json: Option<TraceContentRedactor>,
+    capture: Option<TraceContentCapture>,
 ) -> Result<Response> {
-    let redact_json = redact_json.filter(|_| wire_format == WireFormat::OpenAiResponses);
+    let capture = capture.filter(|_| wire_format == WireFormat::OpenAiResponses);
     let (llm_response, upstream_headers) = match http_response {
         EncodedResponse::Streaming {
             chunks,
             upstream_headers,
             ..
         } => {
-            let chunks = if let Some(redact_json) = redact_json {
+            let chunks = if let Some(capture) = capture {
                 let span = Span::current();
                 chunks
                     .inspect(move |item| {
@@ -917,7 +917,7 @@ fn decode_completion(
                             )
                             && let Some(output) = raw["response"].get("output")
                         {
-                            record_trace_json(&span, "output.value", output, &redact_json);
+                            capture.record_output(&span, output);
                         }
                     })
                     .boxed()
@@ -961,10 +961,10 @@ fn decode_completion(
                     .and_then(|value| value.trim().parse::<f64>().ok())
                     .filter(|usd| usd.is_finite() && *usd >= 0.0);
             }
-            if let Some(redact_json) = redact_json
+            if let Some(capture) = capture
                 && let Some(output) = body.get("output")
             {
-                record_trace_json(&Span::current(), "output.value", output, &redact_json);
+                capture.record_output(&Span::current(), output);
             }
             (LlmResponse::Agg(agg), upstream_headers)
         }

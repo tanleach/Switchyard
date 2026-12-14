@@ -6,6 +6,7 @@
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -14,10 +15,18 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 tokio::task_local! {
     static CAPTURE_ENABLED: ();
-    static TRACE_CONTENT_REDACTOR: TraceContentRedactor;
+    static TRACE_CONTENT: TraceContentCapture;
 }
 
-pub(crate) type TraceContentRedactor = Arc<dyn Fn(String) -> String + Send + Sync>;
+/// Default limit in bytes for JSON inputs on model-call spans.
+pub const DEFAULT_TRACE_INPUT_MAX_BYTES: NonZeroUsize = NonZeroUsize::new(128 * 1024).unwrap();
+const TRACE_OUTPUT_MAX_BYTES: usize = 128 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct TraceContentCapture {
+    max_input_bytes: NonZeroUsize,
+    redact_json: Arc<dyn Fn(String) -> String + Send + Sync>,
+}
 
 /// Enables raw HTTP body events while polling `future` on the current task.
 ///
@@ -40,43 +49,71 @@ pub async fn with_trace_content<T>(
     future: impl Future<Output = T>,
     redact_json: impl Fn(String) -> String + Send + Sync + 'static,
 ) -> T {
-    TRACE_CONTENT_REDACTOR
-        .scope(Arc::new(redact_json), future)
-        .await
+    with_trace_content_input_limit(future, DEFAULT_TRACE_INPUT_MAX_BYTES, redact_json).await
 }
 
-pub(crate) fn trace_content_redactor() -> Option<TraceContentRedactor> {
-    TRACE_CONTENT_REDACTOR.try_with(Arc::clone).ok()
+/// Enables trace content capture with a custom input limit in bytes.
+/// The redactor and output limit behave as in [`with_trace_content`].
+pub async fn with_trace_content_input_limit<T>(
+    future: impl Future<Output = T>,
+    max_input_bytes: NonZeroUsize,
+    redact_json: impl Fn(String) -> String + Send + Sync + 'static,
+) -> T {
+    let capture = TraceContentCapture {
+        max_input_bytes,
+        redact_json: Arc::new(redact_json),
+    };
+    TRACE_CONTENT.scope(capture, future).await
 }
 
-const MAX_CONTENT_BYTES: usize = 128 * 1024;
+pub(crate) fn trace_content_capture() -> Option<TraceContentCapture> {
+    TRACE_CONTENT.try_with(Clone::clone).ok()
+}
 
-pub(crate) fn record_trace_json(
-    span: &Span,
-    field: &'static str,
-    body: &Value,
-    redact_json: &TraceContentRedactor,
-) {
-    let mut content = BoundedJson(Vec::new());
-    if serde_json::to_writer(&mut content, body).is_ok() {
-        let content = redact_json(String::from_utf8(content.0).expect("JSON is UTF-8"));
-        if content.len() <= MAX_CONTENT_BYTES {
-            span.set_attribute(field, content);
-            return;
-        }
+impl TraceContentCapture {
+    pub(crate) fn record_input(&self, span: &Span, body: &Value) {
+        self.record(span, "input.value", body, self.max_input_bytes.get());
     }
-    span.set_attribute(format!("switchyard.{field}.omitted"), "size_limit");
+
+    pub(crate) fn record_output(&self, span: &Span, body: &Value) {
+        self.record(span, "output.value", body, TRACE_OUTPUT_MAX_BYTES);
+    }
+
+    fn record(&self, span: &Span, field: &'static str, body: &Value, max_bytes: usize) {
+        let mut json = BoundedJson {
+            bytes: Vec::new(),
+            size: 0,
+            max_bytes,
+        };
+        if serde_json::to_writer(&mut json, body).is_ok() && json.size <= max_bytes {
+            let content = (self.redact_json)(String::from_utf8(json.bytes).expect("JSON is UTF-8"));
+            json.size = content.len();
+            if json.size <= max_bytes {
+                span.set_attribute(field, content);
+                return;
+            }
+        }
+        span.set_attribute(format!("switchyard.{field}.omitted"), "size_limit");
+        span.set_attribute(
+            format!("switchyard.{field}.size_bytes"),
+            i64::try_from(json.size).unwrap_or(i64::MAX),
+        );
+    }
 }
 
-// Keep exported attributes bounded and avoid storing partial, invalid JSON.
-struct BoundedJson(Vec<u8>);
+// Count the entire JSON value without buffering bytes past the capture limit.
+struct BoundedJson {
+    bytes: Vec<u8>,
+    size: usize,
+    max_bytes: usize,
+}
 
 impl Write for BoundedJson {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > MAX_CONTENT_BYTES - self.0.len() {
-            return Err(io::Error::other("trace content size limit exceeded"));
+        self.size = self.size.saturating_add(buf.len());
+        if self.size <= self.max_bytes {
+            self.bytes.extend_from_slice(buf);
         }
-        self.0.extend_from_slice(buf);
         Ok(buf.len())
     }
 

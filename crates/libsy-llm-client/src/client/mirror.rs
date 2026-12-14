@@ -59,7 +59,7 @@ impl MirroringClient {
         };
         let mirror = Arc::clone(&self.mirror);
         let target = self.target.clone();
-        let redact_json = trace_content_redactor();
+        let capture = trace_content_capture();
         let attempt = tracing::info_span!(
             target: "libsy",
             parent: None,
@@ -77,15 +77,8 @@ impl MirroringClient {
                 let _slot = slot;
                 let outcome = tokio::time::timeout_at(
                     deadline,
-                    run_mirror(
-                        &mirror,
-                        &target,
-                        request,
-                        &primary_body,
-                        streaming,
-                        redact_json,
-                    )
-                    .instrument(attempt.clone()),
+                    run_mirror(&mirror, &target, request, &primary_body, streaming, capture)
+                        .instrument(attempt.clone()),
                 )
                 .await
                 .unwrap_or("timeout");
@@ -119,7 +112,7 @@ async fn run_mirror(
     mut request: LlmRequest,
     primary_body: &Value,
     streaming: bool,
-    redact_json: Option<TraceContentRedactor>,
+    capture: Option<TraceContentCapture>,
 ) -> &'static str {
     if let Some(reason) = skip_reason(primary_body) {
         return reason;
@@ -166,14 +159,14 @@ async fn run_mirror(
         let span = Span::current();
         observability::record_gen_ai_request(&span, &request);
         record_gen_ai_request(&url, provider_model, streaming);
-        if let Some(redact_json) = &redact_json {
-            record_trace_json(&span, "input.value", &body, redact_json);
+        if let Some(capture) = &capture {
+            capture.record_input(&span, &body);
         }
         // The mirror uses its configured transport only, without inbound headers or credentials.
         let result = client
             .send_with_retries(&url, backend, &body, None, target, streaming)
             .await
-            .and_then(|response| decode_completion(response, backend, format, None, redact_json));
+            .and_then(|response| decode_completion(response, backend, format, None, capture));
         let failure = if matches!(result, Err(LlmClientError::Timeout { .. })) {
             "timeout"
         } else {

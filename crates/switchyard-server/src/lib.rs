@@ -1380,9 +1380,14 @@ async fn handle_llm_request(
     );
 
     let execution = route.execute(request, Some(observer));
-    let result = if observability::capture_trace_content() {
+    let result = if let Some(max_input_bytes) = observability::trace_input_max_bytes() {
         let redactor = Arc::clone(&redactor);
-        switchyard_llm_client::with_trace_content(execution, move |json| redactor.json(json)).await
+        switchyard_llm_client::with_trace_content_input_limit(
+            execution,
+            max_input_bytes,
+            move |json| redactor.json(json),
+        )
+        .await
     } else {
         execution.await
     };
